@@ -1,34 +1,34 @@
 import logging
-import asyncio
 from datetime import datetime, timedelta, date
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import (
-    Application, CommandHandler, CallbackQueryHandler, 
-    ConversationHandler, ContextTypes
-)
-
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ConversationHandler, MessageHandler, filters, ContextTypes
 from config import BOT_TOKEN, TIME_SLOTS, ADMIN_IDS
 from excel_loader import ExcelPriceLoader
 from database import Database
-from arnica_sync import ArnicaSync
 
 # Настройка логирования
 logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
-# Состояния для ConversationHandler
+# Состояния для разговора
 SELECTING_SERVICE, SELECTING_DATE, SELECTING_TIME, CONFIRM_BOOKING = range(4)
 
-# Инициализация
+# Инициализация модулей
 price_loader = ExcelPriceLoader('prices.xlsx')
 db = Database()
 
+# Хранилище временных данных пользователя (в памяти)
+user_data_store = {}
+
+# Временные слоты (можно изменить)
+TIME_SLOTS = ['10:00', '11:00', '12:00', '13:00', '14:00', '15:00', '16:00', '17:00', '18:00']
+
+# ---------- Команды ----------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     db.register_user(user.id, user.username, user.full_name)
-    
     await update.message.reply_text(
-        f"✨ Добро пожаловать, {user.first_name}!\n\n"
-        "Я бот для записи на услуги.\n\n"
+        "✨ Добро пожаловать!\n\n"
         "📋 /price — посмотреть прайс-лист\n"
         "📅 /book — записаться на услугу\n"
         "📝 /my_bookings — мои записи\n"
@@ -36,234 +36,275 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 async def price(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Показывает прайс-лист из Excel"""
     services = price_loader.get_all_services()
-    
     if not services:
         await update.message.reply_text("❌ Прайс-лист временно недоступен")
         return
-    
-    price_text = "💰 **Наш прайс-лист**\n\n"
-    for service in services[:30]:
-        price_text += f"• {service['name'][:50]} — {service['price']:,.0f} ₽\n"
-    
+
+    text = "💰 **НАШ ПРАЙС-ЛИСТ**\n\n"
+    for s in services[:30]:
+        text += f"• {s['name'][:45]} — {s['price']:,.0f} ₽\n"
     if len(services) > 30:
-        price_text += f"\n... и еще {len(services) - 30} услуг. Для записи используйте /book"
-    
-    keyboard = [[InlineKeyboardButton("📅 Записаться", callback_data="book")]]
-    await update.message.reply_text(price_text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
+        text += f"\n... и еще {len(services)-30} услуг"
+
+    keyboard = [[InlineKeyboardButton("📅 Записаться", callback_data="book_now")]]
+    await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
 
 async def book_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Начало записи (по команде /book или по кнопке)"""
+    query = update.callback_query
+    if query:
+        await query.answer()
+        message = query.message
+    else:
+        message = update.message
+
     services = price_loader.get_all_services()
-    
     if not services:
-        await update.message.reply_text("❌ Нет доступных услуг")
-        return ConversationHandler.END
-    
+        await message.reply_text("❌ Нет доступных услуг")
+        return
+
     keyboard = []
-    for service in services[:20]:
-        keyboard.append([InlineKeyboardButton(
-            f"{service['name'][:40]} — {service['price']:,.0f} ₽", 
-            callback_data=f"service_{service['id']}"
-        )])
-    
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    await update.message.reply_text("Выберите услугу:", reply_markup=reply_markup)
+    for s in services[:15]:
+        keyboard.append([InlineKeyboardButton(f"{s['name'][:35]} — {s['price']:,.0f} ₽", callback_data=f"serv_{s['id']}")])
+    keyboard.append([InlineKeyboardButton("🔙 Назад", callback_data="back_to_start")])
+
+    if query:
+        await query.edit_message_text("Выберите услугу:", reply_markup=InlineKeyboardMarkup(keyboard))
+    else:
+        await message.reply_text("Выберите услугу:", reply_markup=InlineKeyboardMarkup(keyboard))
     return SELECTING_SERVICE
 
 async def select_service(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    
+
+    if query.data == "back_to_start":
+        await start(query, context)
+        return ConversationHandler.END
+
     service_id = int(query.data.split('_')[1])
     service = price_loader.get_service_by_id(service_id)
-    
     if not service:
         await query.edit_message_text("❌ Услуга не найдена")
         return ConversationHandler.END
-    
-    context.user_data['booking'] = {
-        'service_id': service['id'],
-        'service_name': service['name'],
-        'price': service['price'],
-        'duration': service['duration']
-    }
-    
+
+    user_id = query.from_user.id
+    if user_id not in user_data_store:
+        user_data_store[user_id] = {}
+    user_data_store[user_id]['service'] = service
+
+    # Показать выбор даты (следующие 7 дней)
     keyboard = []
     today = date.today()
-    
     for i in range(7):
         booking_date = today + timedelta(days=i)
-        day_name = ['ПН', 'ВТ', 'СР', 'ЧТ', 'ПТ', 'СБ', 'ВС'][booking_date.weekday()]
+        day_names = ['ПН', 'ВТ', 'СР', 'ЧТ', 'ПТ', 'СБ', 'ВС']
+        day_name = day_names[booking_date.weekday()]
         date_str = booking_date.strftime('%d.%m.%Y')
-        keyboard.append([InlineKeyboardButton(
-            f"{date_str} ({day_name})", 
-            callback_data=f"date_{booking_date.isoformat()}"
-        )])
-    
-    reply_markup = InlineKeyboardMarkup(keyboard)
+        keyboard.append([InlineKeyboardButton(f"{date_str} ({day_name})", callback_data=f"date_{booking_date.isoformat()}")])
+    keyboard.append([InlineKeyboardButton("🔙 Назад", callback_data="back_to_services")])
+
     await query.edit_message_text(
         f"✅ Выбрано: {service['name'][:50]}\n💰 {service['price']:,.0f} ₽\n\n📅 Выберите дату:",
-        reply_markup=reply_markup
+        reply_markup=InlineKeyboardMarkup(keyboard)
     )
     return SELECTING_DATE
 
 async def select_date(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    
+
+    if query.data == "back_to_services":
+        await book_start(update, context)
+        return SELECTING_SERVICE
+
     booking_date = query.data.split('_')[1]
-    context.user_data['booking']['date'] = booking_date
-    
+    user_id = query.from_user.id
+    user_data_store[user_id]['date'] = booking_date
+
+    # Показать свободные временные слоты
     keyboard = []
-    for time_slot in TIME_SLOTS:
-        if db.is_time_slot_free(booking_date, time_slot):
-            keyboard.append([InlineKeyboardButton(f"🕐 {time_slot}", callback_data=f"time_{time_slot}")])
-    
-    if not keyboard:
-        await query.edit_message_text("Нет свободных слотов. Выберите другую дату:")
-        return SELECTING_DATE
-    
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    await query.edit_message_text("⏰ Выберите время:", reply_markup=reply_markup)
+    for slot in TIME_SLOTS:
+        keyboard.append([InlineKeyboardButton(f"🕐 {slot}", callback_data=f"time_{slot}")])
+    keyboard.append([InlineKeyboardButton("🔙 Назад", callback_data="back_to_date")])
+
+    await query.edit_message_text(
+        f"📅 Дата: {booking_date}\n\n⏰ Выберите время:",
+        reply_markup=InlineKeyboardMarkup(keyboard)
+    )
     return SELECTING_TIME
 
 async def select_time(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    
+
+    if query.data == "back_to_date":
+        await select_service(update, context)
+        return SELECTING_SERVICE
+
     booking_time = query.data.split('_')[1]
-    booking_date = context.user_data['booking']['date']
-    
-    if not db.is_time_slot_free(booking_date, booking_time):
-        await query.edit_message_text("Это время уже занято. Выберите другое:")
-        return SELECTING_TIME
-    
-    context.user_data['booking']['time'] = booking_time
-    booking = context.user_data['booking']
-    
+    user_id = query.from_user.id
+    user_data_store[user_id]['time'] = booking_time
+
+    service = user_data_store[user_id]['service']
+    booking_date = user_data_store[user_id]['date']
+
     confirm_text = (
-        "📝 **Подтвердите запись**\n\n"
-        f"Услуга: {booking['service_name'][:50]}\n"
-        f"Стоимость: {booking['price']:,.0f} ₽\n"
-        f"Дата: {booking['date']}\n"
+        "📝 **ПОДТВЕРДИТЕ ЗАПИСЬ**\n\n"
+        f"Услуга: {service['name'][:50]}\n"
+        f"Стоимость: {service['price']:,.0f} ₽\n"
+        f"Дата: {booking_date}\n"
         f"Время: {booking_time}\n\n"
         "✅ Всё верно?"
     )
-    
     keyboard = [
-        [InlineKeyboardButton("✅ Да", callback_data="confirm_yes")],
-        [InlineKeyboardButton("❌ Нет", callback_data="confirm_no")]
+        [InlineKeyboardButton("✅ Да, записаться", callback_data="confirm_yes")],
+        [InlineKeyboardButton("❌ Нет, отмена", callback_data="confirm_no")]
     ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    await query.edit_message_text(confirm_text, reply_markup=reply_markup, parse_mode='Markdown')
+    await query.edit_message_text(confirm_text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
     return CONFIRM_BOOKING
 
 async def confirm_booking(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    
+
     if query.data == "confirm_no":
-        await query.edit_message_text("❌ Запись отменена.")
+        await query.edit_message_text("❌ Запись отменена. /book — для новой записи")
         return ConversationHandler.END
-    
-    booking = context.user_data['booking']
-    user = update.effective_user
-    
-    booking_id = db.save_booking(
-        user_id=user.id,
-        service_id=booking['service_id'],
-        service_name=booking['service_name'],
-        price=booking['price'],
-        booking_date=booking['date'],
-        booking_time=booking['time']
-    )
-    
-    await query.edit_message_text(
-        f"✅ Запись #{booking_id} подтверждена!\n\n"
-        f"Услуга: {booking['service_name'][:50]}\n"
-        f"Дата: {booking['date']} в {booking['time']}\n\n"
-        f"Посмотреть записи: /my_bookings",
+
+    user_id = query.from_user.id
+    user_data_store[user_id]['status'] = 'waiting_phone'
+
+    # Удаляем сообщение с инлайн-клавиатурой
+    await query.message.delete()
+
+    # Кнопка для отправки номера телефона
+    phone_button = KeyboardButton("📱 Отправить номер телефона", request_contact=True)
+    reply_markup = ReplyKeyboardMarkup([[phone_button]], resize_keyboard=True, one_time_keyboard=True)
+    await query.message.chat.send_message(
+        "📞 **Остался последний шаг!**\n\nПоделитесь вашим номером телефона, чтобы мы могли с вами связаться.",
+        reply_markup=reply_markup,
         parse_mode='Markdown'
     )
-    context.user_data.clear()
     return ConversationHandler.END
 
+async def handle_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка номера телефона и сохранение записи"""
+    contact = update.message.contact
+    user_id = update.effective_user.id
+    user_name = update.effective_user.first_name
+
+    if user_id not in user_data_store or user_data_store[user_id].get('status') != 'waiting_phone':
+        await update.message.reply_text("❌ Сначала выберите услугу через /book")
+        return
+
+    phone = contact.phone_number
+    data = user_data_store[user_id]
+    service = data['service']
+    booking_date = data['date']
+    booking_time = data['time']
+
+    # Сохраняем запись в базу данных (вы можете добавить сюда сохранение в файл или CRM)
+    booking_id = db.save_booking(
+        user_id=user_id,
+        service_id=service['id'],
+        service_name=service['name'],
+        price=service['price'],
+        booking_date=booking_date,
+        booking_time=booking_time
+    )
+
+    # Формируем информацию о записи для администратора
+    booking_info = (
+        f"\n{'='*50}\n"
+        f"🆕 **НОВАЯ ЗАПИСЬ**\n"
+        f"{'='*50}\n"
+        f"👤 Клиент: {user_name} (@{update.effective_user.username or 'нет username'})\n"
+        f"📞 Телефон: {phone}\n"
+        f"💇 Услуга: {service['name']}\n"
+        f"💰 Цена: {service['price']:,.0f} ₽\n"
+        f"📅 Дата: {booking_date}\n"
+        f"⏰ Время: {booking_time}\n"
+        f"🆔 ID записи: {booking_id}\n"
+        f"{'='*50}\n"
+    )
+
+    logger.info(booking_info)  # Вывод в консоль
+
+    # Отправляем уведомление администратору
+    try:
+        for admin_id in ADMIN_IDS:
+            await context.bot.send_message(admin_id, booking_info, parse_mode='Markdown')
+    except Exception as e:
+        logger.error(f"Не удалось отправить уведомление админу: {e}")
+
+    # Убираем клавиатуру с номером телефона
+    await update.message.reply_text(
+        f"✅ **Вы успешно записаны!**\n\n"
+        f"💇 Услуга: {service['name']}\n"
+        f"📅 Дата: {booking_date}\n"
+        f"⏰ Время: {booking_time}\n"
+        f"💰 Стоимость: {service['price']:,.0f} ₽\n\n"
+        f"Мы свяжемся с вами по номеру {phone} для подтверждения.\n\n"
+        f"Спасибо, что выбрали нас! ✨",
+        parse_mode='Markdown',
+        reply_markup=ReplyKeyboardRemove()
+    )
+    await update.message.reply_text("Главное меню:\n/price — прайс\n/book — новая запись\n/my_bookings — мои записи")
+
+    # Очищаем временные данные
+    del user_data_store[user_id]
+
 async def my_bookings(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Показывает записи пользователя"""
     user = update.effective_user
     bookings = db.get_user_bookings(user.id)
-    
     if not bookings:
         await update.message.reply_text("У вас нет активных записей. /book")
         return
-    
     text = "📝 **Ваши записи:**\n\n"
-    for booking in bookings:
-        date_display = datetime.fromisoformat(booking['booking_date']).strftime('%d.%m.%Y')
-        text += f"#{booking['id']} — {booking['service_name'][:30]}\n   {date_display} в {booking['booking_time']}\n\n"
-    
+    for b in bookings:
+        date_display = datetime.fromisoformat(b['booking_date']).strftime('%d.%m.%Y')
+        text += f"🆔 #{b['id']} — {b['service_name'][:30]}\n   {date_display} в {b['booking_time']}\n\n"
     await update.message.reply_text(text[:4000], parse_mode='Markdown')
 
-async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    bookings = db.get_user_bookings(user.id)
-    
-    if not bookings:
-        await update.message.reply_text("У вас нет активных записей.")
-        return
-    
-    keyboard = []
-    for booking in bookings:
-        date_display = datetime.fromisoformat(booking['booking_date']).strftime('%d.%m')
-        keyboard.append([InlineKeyboardButton(
-            f"#{booking['id']} — {booking['service_name'][:30]} ({date_display} {booking['booking_time']})",
-            callback_data=f"cancel_{booking['id']}"
-        )])
-    
-    await update.message.reply_text("Выберите запись для отмены:", reply_markup=InlineKeyboardMarkup(keyboard))
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Отмена текущей записи (сброс состояния)"""
+    user_id = update.effective_user.id
+    if user_id in user_data_store:
+        del user_data_store[user_id]
+    await update.message.reply_text("❌ Запись отменена. /book — для новой записи")
 
-async def cancel_booking(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    
-    booking_id = int(query.data.split('_')[1])
-    user = update.effective_user
-    
-    booking = db.get_booking_by_id(booking_id, user.id)
-    
-    if not booking:
-        await query.edit_message_text("❌ Запись не найдена.")
-        return
-    
-    if db.cancel_booking(booking_id, user.id):
-        await query.edit_message_text(f"✅ Запись #{booking_id} отменена.")
-    else:
-        await query.edit_message_text("❌ Не удалось отменить запись.")
-
+# ---------- Запуск бота ----------
 def main():
-    print("Запуск бота...")
+    print("🚀 Запуск бота...")
     application = Application.builder().token(BOT_TOKEN).build()
-    
-    booking_handler = ConversationHandler(
-        entry_points=[CommandHandler('book', book_start)],
+
+    # ConversationHandler для процесса записи
+    conv_handler = ConversationHandler(
+        entry_points=[
+            CommandHandler('book', book_start),
+            CallbackQueryHandler(book_start, pattern='^book_now$')
+        ],
         states={
-            SELECTING_SERVICE: [CallbackQueryHandler(select_service, pattern='^service_')],
-            SELECTING_DATE: [CallbackQueryHandler(select_date, pattern='^date_')],
-            SELECTING_TIME: [CallbackQueryHandler(select_time, pattern='^time_')],
-            CONFIRM_BOOKING: [CallbackQueryHandler(confirm_booking, pattern='^(confirm_yes|confirm_no)')],
+            SELECTING_SERVICE: [CallbackQueryHandler(select_service, pattern='^serv_|^back_to_services$')],
+            SELECTING_DATE: [CallbackQueryHandler(select_date, pattern='^date_|^back_to_services$')],
+            SELECTING_TIME: [CallbackQueryHandler(select_time, pattern='^time_|^back_to_date$')],
+            CONFIRM_BOOKING: [CallbackQueryHandler(confirm_booking, pattern='^confirm_|^back_to_date$')],
         },
-        fallbacks=[CommandHandler('cancel', start)],
+        fallbacks=[CommandHandler('cancel', cancel)],
     )
-    
-    application.add_handler(CommandHandler('start', start))
-    application.add_handler(CommandHandler('price', price))
-    application.add_handler(booking_handler)
-    application.add_handler(CommandHandler('my_bookings', my_bookings))
-    application.add_handler(CommandHandler('cancel', cancel_command))
-    application.add_handler(CallbackQueryHandler(cancel_booking, pattern='^cancel_'))
-    
-    print("🤖 Бот запущен.")
+
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("price", price))
+    application.add_handler(conv_handler)
+    application.add_handler(CommandHandler("my_bookings", my_bookings))
+    application.add_handler(CommandHandler("cancel", cancel))
+    application.add_handler(MessageHandler(filters.CONTACT, handle_contact))
+
+    print("🤖 Бот запущен. Нажмите Ctrl+C для остановки.")
     application.run_polling()
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
